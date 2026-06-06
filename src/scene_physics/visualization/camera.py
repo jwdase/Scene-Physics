@@ -13,7 +13,8 @@ from scene_physics.kernels.image_process import (
 )
 
 class Camera:
-    def __init__(self, intrinsics : CameraIntrinsics, model, num_worlds : int):
+    def __init__(self, intrinsics : CameraIntrinsics, model, num_worlds : int,
+                 alloc_points : bool = True):
         self.intrinsics = intrinsics
         self.model = model
         self.num_worlds = num_worlds
@@ -31,9 +32,12 @@ class Camera:
                 )
 
         self.depth_image = self.sensor.create_depth_image_output()
-        self.points_gpu = wp.empty(
-                self.depth_image.shape,
-                dtype=wp.vec3f
+        # Depth-only consumers (e.g. the data_gen occlusion render) skip this; it is a
+        # (num_worlds, 1, H*W) vec3 buffer — 3x the depth image — used only to back the
+        # point-cloud output of render_point_cloud(s).
+        self.points_gpu = (
+                wp.empty(self.depth_image.shape, dtype=wp.vec3f)
+                if alloc_points else None
             )
 
     def render(self, state):
