@@ -23,7 +23,8 @@ import bpy
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from material_specs import DEFAULT as _DEFAULT  # noqa: E402
-from material_specs import MATERIAL_SPECS  # noqa: E402
+from material_specs import has_spec as _has_spec  # noqa: E402
+from material_specs import spec_for  # noqa: E402
 
 # Global gain on bump strength so procedural relief actually reads under the soft
 # studio lighting. Per-material albedo/roughness/contrast knobs have defaults below.
@@ -208,11 +209,11 @@ def build_material(name: str, spec: dict) -> bpy.types.Material:
 
 
 def has_spec(name: str) -> bool:
-    return name in MATERIAL_SPECS
+    return _has_spec(name)
 
 
 def assign_material(obj: bpy.types.Object, name: str) -> None:
-    spec = MATERIAL_SPECS.get(name, _DEFAULT)
+    spec = spec_for(name)  # resolves _ref duplicates to their base object's spec
     mat = build_material(name, spec)
     obj.data.materials.clear()
     obj.data.materials.append(mat)

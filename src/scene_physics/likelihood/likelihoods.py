@@ -136,7 +136,8 @@ class ParallelPhysicsLikelihood:
         get_rank = lambda a : rankdata(a, method="average") - 1.0
 
         # Get still render: Want HIGH simularity
-        sim = get_rank(self.still(scene))
+        initial_score = self.still(scene)
+        sim = get_rank(initial_score)
 
         # Get initial contacts: Want LOW contacts
         pen = get_rank(-self._get_penetration(scene, object_collection)) # Want LOW 
@@ -151,7 +152,7 @@ class ParallelPhysicsLikelihood:
             LAMBDA_PENETRATION * pen / pen.sum() +
             LAMBDA_MOVEMENT * disp / disp.sum() +
             LAMBDA_ROT * rot / rot.sum()
-            )
+            ), initial_score.max()
 
 
     def _get_physics_results(self, scene, object_collection : Object_Collection):

@@ -43,7 +43,12 @@ def _add_table_box_collider(builder, scene_usd):
     makeup_path = Path(str(scene_usd).replace("_physics.usdc", "_makeup.json"))
     # makeup["static"][0] is the (USD-safe) table name; for the dataset table it equals the
     # library .obj name. Fall back to scene_gen's default table if no makeup sits alongside.
-    table_name = json.loads(makeup_path.read_text())["static"][0] if makeup_path.exists() else TABLE
+    # Guard on the .json suffix: for hand-authored scenes the replace above is a no-op, so
+    # makeup_path points at the binary .usdc itself and read_text() would blow up.
+    if makeup_path.suffix == ".json" and makeup_path.exists():
+        table_name = json.loads(makeup_path.read_text())["static"][0]
+    else:
+        table_name = TABLE
     table = load_object(table_name)
 
     half = 0.5 * (table.aabb_max - table.aabb_min)

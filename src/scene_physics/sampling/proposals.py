@@ -143,7 +143,7 @@ class XYProposer(Proposer):
         # Keep Top Likelihood - Go into allocs to find top for that object
         proposals[0, :] = positions[np.argmax(weights)]
         
-        idx = self.rng.choice(self.num_worlds, size=self.num_worlds-1, p=weights, replace=True)
+        idx = self.rng.choice(self.num_worlds, size=self.num_worlds-1, p=(weights / weights.sum()), replace=True)
         proposals[1:, :] = positions[idx]
 
         # Add Gaussian Noise

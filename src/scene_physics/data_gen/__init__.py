@@ -15,6 +15,7 @@ from scene_physics.data_gen.scene_gen import (
     generate_dataset_parallel,
     generate_scene,
 )
+from scene_physics.data_gen.occluder_fix import FixResult, fix_scene
 
 __all__ = [
     "LoadedObject",
@@ -30,4 +31,6 @@ __all__ = [
     "generate_dataset",
     "generate_dataset_parallel",
     "generate_scene",
+    "FixResult",
+    "fix_scene",
 ]

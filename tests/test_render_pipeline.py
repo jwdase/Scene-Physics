@@ -24,7 +24,7 @@ import pytest
 from PIL import Image
 
 from scene_physics.configs.camera import default_camera
-from scene_physics.visualization.blender.material_specs import MATERIAL_SPECS
+from scene_physics.visualization.blender.material_specs import has_spec
 
 ROOT = Path(__file__).resolve().parents[1]
 SCENES = ROOT / "resources" / "generated_scenes"
@@ -48,7 +48,9 @@ def test_materials_cover_dataset():
     (otherwise it would silently fall back to flat gray in the stimulus)."""
     objects = _distinct_dataset_objects()
     assert objects, "no truth.json files found"
-    missing = objects - set(MATERIAL_SPECS)
+    # has_spec resolves _ref duplicates to their base object's material, so they
+    # are covered too (and never silently fall back to flat gray).
+    missing = {n for n in objects if not has_spec(n)}
     assert not missing, f"objects with no material spec: {sorted(missing)}"
 
 

@@ -31,24 +31,24 @@ class ImportanceSampler:
         obj.propose(self.state, likelihood)
 
         # Get likelihood function
-        likelihood = self.likelihood_fn.physics(self.state, self.objects)
+        likelihood, sim = self.likelihood_fn.physics(self.state, self.objects)
 
-        return likelihood
+        return likelihood, sim
     
     def gibb_sample(self, iterations):
         """Gibbs Sample over all objects in the scene"""
 
-        likelihood = self.likelihood_fn.physics(self.state, self.objects)
+        likelihood, _ = self.likelihood_fn.physics(self.state, self.objects)
 
         for i in range(iterations):
             obj = self.objects.get_random()
-            likelihood = self.sample(obj, likelihood)
+            likelihood, sim = self.sample(obj, likelihood)
 
             self.likelihood.append(likelihood)
-            print(f"Iteration {i}, Likelihood: {likelihood.max()}")
+            print(f"Iteration {i}, Likelihood: {sim}")
 
             with open(self.sampling_path, 'a') as f:
-                f.write(f"{i},{obj.name},{likelihood.max()}\n")
+                f.write(f"{i},{obj.name},{sim}\n")
 
 
     def gen_plots(self, save_dir):
