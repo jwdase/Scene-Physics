@@ -27,6 +27,7 @@ from __future__ import annotations
 import os
 import gc
 import json
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -44,7 +45,6 @@ from scene_physics.data_gen.object_library import (
 from scene_physics.data_gen.usd_export import UsdBody, write_layout_usd, safe_usd_name
 from scene_physics.visualization.camera import Camera, SingleWorldCamera
 from scene_physics.configs.camera import CameraIntrinsics, default_camera
-from scene_physics.kernels.image_process import render_point_clouds_batch
 
 # Physics / settling
 GRAVITY = -9.81
@@ -108,8 +108,13 @@ CANDIDATE_BUDGET = 25
 # Worlds settled simultaneously per batch by generate_dataset_parallel (one GPU, no sharding).
 # Size to GPU memory: each world holds the hull settle bodies plus, transiently, full-mesh
 # render copies. ~64 is comortable on an 80 GB H100; drop it on smaller cards.
-DEFAULT_BATCH_WORLDS = int(os.environ.get("NUM_WORLDS" , 5)) 
+DEFAULT_BATCH_WORLDS = int(os.environ.get("NUM_WORLDS" , 5))
 # render copies. ~64 is comfortable on an 80 GB H100; drop it on smaller cards.
+# Background threads used by generate_dataset_parallel to author USD/JSON artifacts (Tier 1).
+# Writing is pure CPU/IO (pxr + numpy + json), so it overlaps with the next batch's GPU work
+# rather than blocking it. The GIL serializes the Python-level pxr calls, so a few workers
+# (overlapping during pxr's I/O on Save) is plenty; bump only if writing starves the GPU.
+WRITE_WORKERS = int(os.environ.get("WRITE_WORKERS", 4))
 TABLE = "dining_room_table"
 
 
@@ -339,14 +344,22 @@ def _build_model(table: LoadedObject, placements: list[_Placement]):
     return builder.finalize(), index
 
 
-def _build_batched_model(table: LoadedObject, batch: list[list[_Placement]]):
-    """Allocate one Newton model holding `len(batch)` independent scenes as separate worlds.
+def _prepare_batched_builder(table: LoadedObject, batch: list[list[_Placement]]):
+    """Build (but do NOT finalize) one ModelBuilder holding `len(batch)` scenes as worlds.
 
     Each scene becomes a collision-isolated world via `add_world` (all stacked at the origin —
     isolation is by world index, not spacing, which keeps the solver numerically stable). One
-    shared global ground plane sits under every world. Returns the finalized model and a list
-    of per-world `{name: global_body_index}` dicts (the global index is the per-world body
+    shared global ground plane sits under every world. Returns the unfinalized builder and a
+    list of per-world `{name: global_body_index}` dicts (the global index is the per-world body
     offset, captured before each `add_world`, plus the body's local index).
+
+    Everything here is host-side: ModelBuilder list/array assembly, analytic inertia scaling
+    for the cached-inertia meshes (`add_shape_convex_hull` -> `compute_shape_inertia` takes the
+    analytic path because `newton.Mesh` computes inertia at construction), and numpy collision
+    radii. It launches no Warp kernels and allocates nothing on the GPU **provided every mesh
+    is already cached** (a fresh `newton.Mesh` would launch an inertia kernel in its
+    constructor — see `_warm_object_cache`). That makes it safe to run on a background thread
+    while the main thread drives GPU work; `finalize()` (the GPU upload) stays on the caller.
     """
     main = newton.ModelBuilder(up_axis=newton.Axis.Z, gravity=GRAVITY)
     main.add_ground_plane()
@@ -359,7 +372,31 @@ def _build_batched_model(table: LoadedObject, batch: list[list[_Placement]]):
         main.add_world(sub)
         indices.append({name: base + bi for name, bi in local.items()})
 
-    return main.finalize(), indices
+    return main, indices
+
+
+def _build_batched_model(table: LoadedObject, batch: list[list[_Placement]]):
+    """Allocate one finalized Newton model holding `len(batch)` scenes as separate worlds.
+
+    Thin wrapper over `_prepare_batched_builder` + `finalize()` for callers that want the
+    whole thing on one thread (e.g. the non-prefetched path / tests).
+    """
+    builder, indices = _prepare_batched_builder(table, batch)
+    return builder.finalize(), indices
+
+
+def _warm_object_cache(spec: SceneSpec) -> None:
+    """Pre-load (and lru-cache) the table, target, and every pool object on the caller's thread.
+
+    `load_object` constructs a `newton.Mesh`, whose constructor launches a GPU inertia kernel,
+    so doing it up-front here means later sampling/building on a background thread only ever
+    hits the cache (pure CPU) and never launches a kernel. It also forces Warp initialization
+    onto this (main) thread rather than a worker."""
+    load_object(spec.table)
+    load_object(spec.target)
+    for names in spec.pool.values():
+        for name in names:
+            load_object(name)
 
 
 def _settle_loop(model):
@@ -520,41 +557,57 @@ def _occ_frac(depth_full: np.ndarray, depth_obj: np.ndarray, max_depth: float) -
     return float(occluded.sum()) / n
 
 
-def _render_depth_batch(table, batch, settled, indices, intrinsics, *, include_table, select):
-    """Render one depth image per world for a batch, using full visual meshes.
+def _render_depth_passes(table, batch, settled, indices, intrinsics, passes):
+    """Render every (pass x world) depth image in ONE raytrace; return per-pass depth lists.
 
-    Each world is built as its own `add_world` sub-model containing (optionally) the table
-    mesh plus the (obj, pose) items returned by `select(world_idx, placements_w, index_w)`.
-    Returns a list of (H, W) depth arrays, one per world. Settling happens on convex hulls
-    elsewhere; the ray-trace sensor needs triangle meshes, so depth is taken from this
-    mesh-built copy posed at the settled `body_q`.
+    `passes` is a list of `(include_table, select)`, where `select(world_idx, placements_w,
+    index_w)` yields the `(obj, pose)` items for that pass's world (full scene / target-only /
+    stacked-only). All passes are packed **pass-major** into a single model of
+    `len(passes) * len(batch)` collision/render-isolated worlds (pass `p`, world `w` -> world
+    index `p*n + w`) and rendered together, so one `ModelBuilder` assembly, one `finalize`, one
+    camera/BVH build, one render launch and one GPU->CPU copy cover all of them — instead of one
+    of each per pass. Every world is its own `add_world` sub-model (the ray sensor isolates by
+    world index), so a packed world's depth is identical to rendering that pass alone.
+
+    Memory: shared `newton.Mesh` geometry is referenced, not duplicated, across worlds, so the
+    extra worlds add only per-instance BVH/transform records (and the table mesh stays in the
+    full pass only). Depth is all that's needed, so the point-cloud kernel and its
+    `(total, 1, H*W)` vec3 buffer are skipped (`alloc_points=False`, direct `sensor.render`).
+
+    Settling happens on convex hulls elsewhere; the ray-trace sensor needs triangle meshes, so
+    depth is taken from this mesh-built copy posed at the settled `body_q`.
+
+    Returns `[[ (H, W) depth for each world ] for each pass]`, aligned with `passes`.
     """
     static_cfg = newton.ModelBuilder.ShapeConfig(density=0.0, mu=MU, restitution=RESTITUTION)
     dyn_cfg = newton.ModelBuilder.ShapeConfig(density=DENSITY, mu=MU, restitution=RESTITUTION)
+    n = len(batch)
 
     main = newton.ModelBuilder(up_axis=newton.Axis.Z, gravity=GRAVITY)
-    for w, placements_w in enumerate(batch):
-        sub = newton.ModelBuilder(up_axis=newton.Axis.Z, gravity=GRAVITY)
-        if include_table:
-            sub.add_shape_mesh(
-                body=-1, xform=wp.transform((0, 0, 0), wp.quat_identity()),
-                mesh=table.mesh, cfg=static_cfg,
-            )
-        for obj, pose in select(w, placements_w, indices[w]):
-            bi = sub.add_body(xform=_xform(pose))
-            sub.add_shape_mesh(body=bi, mesh=obj.mesh, cfg=dyn_cfg)
-        main.add_world(sub)
+    for include_table, select in passes:
+        for w, placements_w in enumerate(batch):
+            sub = newton.ModelBuilder(up_axis=newton.Axis.Z, gravity=GRAVITY)
+            if include_table:
+                sub.add_shape_mesh(
+                    body=-1, xform=wp.transform((0, 0, 0), wp.quat_identity()),
+                    mesh=table.mesh, cfg=static_cfg,
+                )
+            for obj, pose in select(w, placements_w, indices[w]):
+                bi = sub.add_body(xform=_xform(pose))
+                sub.add_shape_mesh(body=bi, mesh=obj.mesh, cfg=dyn_cfg)
+            main.add_world(sub)
 
     model = main.finalize()
-    n = len(batch)
-    cam = Camera(intrinsics, model, num_worlds=n)
+    total = len(passes) * n
+    cam = Camera(intrinsics, model, num_worlds=total, alloc_points=False)
     h, w = intrinsics.height, intrinsics.width
-    render_point_clouds_batch(
-        cam.sensor, model.state(), cam.camera_transforms, cam.camera_rays,
-        cam.depth_image, cam.points_gpu, h, w, intrinsics.max_depth, n,
-    )
-    depth = cam.depth_image.numpy()
-    return [depth[i, 0].reshape(h, w) for i in range(n)]
+    # Depth only: drive the sensor directly so we skip the point-cloud kernel + DLPack copy that
+    # render_point_clouds_batch would run (and whose output we never use here).
+    cam.sensor.render(model.state(), cam.camera_transforms, cam.camera_rays,
+                      depth_image=cam.depth_image)
+    depth = cam.depth_image.numpy()  # (total, 1, H*W) — one GPU->CPU copy for every pass
+    return [[depth[p * n + i, 0].reshape(h, w) for i in range(n)]
+            for p in range(len(passes))]
 
 
 def _on_table(pose, obj, table) -> bool:
@@ -761,7 +814,8 @@ def _validate_world(w, target, batch, metas, settled, qd, indices, table, model,
 
 def generate_dataset_parallel(spec, n_scenes, out_root, num_worlds=DEFAULT_BATCH_WORLDS,
                               seed=0, intrinsics=default_camera, start_index=1,
-                              max_candidates=None):
+                              max_candidates=None, prefetch=True, async_writes=True,
+                              write_workers=WRITE_WORKERS, merge_renders=True):
     """Single-GPU batched oversample-and-filter generation.
 
     Allocates `num_worlds` Newton worlds at once (one independent candidate scene per world),
@@ -769,6 +823,27 @@ def generate_dataset_parallel(spec, n_scenes, out_root, num_worlds=DEFAULT_BATCH
     repeating batches until `n_scenes` good scenes are saved (or the candidate budget is hit).
     No per-scene retry and no job sharding: one process drives many worlds on one GPU. Heavy
     GPU objects are localized per batch and gc'd, so memory is bounded by `num_worlds`.
+
+    Two CPU/GPU-overlap optimizations hide host work behind the GPU (both on by default and
+    toggleable for A/B testing; with both off the loop is the original bulk-synchronous one):
+
+    - `prefetch` (Tier 2): the *next* batch's pure-CPU prep — sampling placements and building
+      the (unfinalized) ModelBuilder — runs on a single background thread while this batch's
+      settle+render run on the GPU. `finalize()` (GPU upload) stays on this thread. The worker
+      is the only thread that touches `rng`, one batch at a time and in order, so the random
+      sequence — and therefore every emitted scene — is identical to the synchronous path.
+    - `async_writes` (Tier 1): authoring each passer's USD/JSON (pure CPU/IO, no GPU) is
+      dispatched to a `write_workers`-wide thread pool and drained at the end, so writes
+      overlap the next batch's GPU work instead of blocking the validation loop.
+    - `merge_renders` (the big render win): the three occlusion depth passes (full scene /
+      target-only / stacked-only) are packed into ONE raytrace over `3*num_worlds` worlds
+      instead of three separate model builds + cameras + renders + copies. Off -> the three
+      passes are rendered one at a time (still via `_render_depth_passes`, one pass each).
+
+    Determinism: for a given `seed` the saved per-scene artifacts are identical regardless of
+    these flags (only timing and the scene_stats footer's wasted-prep accounting can differ);
+    the packed and per-pass renders produce identical depth because each world is isolated.
+    Both paths keep the cache warm via `_warm_object_cache` first.
     """
     rng = np.random.default_rng(seed)
     out_root = Path(out_root)
@@ -779,89 +854,154 @@ def generate_dataset_parallel(spec, n_scenes, out_root, num_worlds=DEFAULT_BATCH
     target = spec.target
     max_depth = intrinsics.max_depth
 
+    # Warm every mesh on this (main) thread so the prefetch worker only hits the lru_cache
+    # (no newton.Mesh construction -> no GPU inertia kernel off the main thread) and Warp is
+    # initialized here rather than on a worker.
+    _warm_object_cache(spec)
+
     print(f"[generate_dataset_parallel] allocating {num_worlds} worlds/batch on "
-          f"{wp.get_device()} -> {n_scenes} scenes (candidate budget {max_candidates})")
+          f"{wp.get_device()} -> {n_scenes} scenes (candidate budget {max_candidates}; "
+          f"prefetch={prefetch}, async_writes={async_writes})")
+
+    # CPU-only batch prep (safe to run on a background thread; see _prepare_batched_builder).
+    def prepare(bs):
+        batch, metas = [], []
+        for _ in range(bs):
+            placements, occluder, surrounders, stacked = _sample_placements(spec, rng, table)
+            batch.append(placements)
+            metas.append((occluder, surrounders, stacked))
+        builder, indices = _prepare_batched_builder(table, batch)
+        return batch, metas, builder, indices
+
+    reserved = 0  # candidates handed to prep so far (sizes each batch; mirrors the old counter)
+
+    def make_pending():
+        """Reserve and start the next batch's prep, or None if the budget is exhausted.
+
+        Returns `(bs, work)` where `work` is a Future (prefetch) or the bs itself (eager —
+        prep is deferred to `resolve` so it still runs in loop order, just synchronously)."""
+        nonlocal reserved
+        bs = min(num_worlds, max_candidates - reserved)
+        if bs <= 0:
+            return None
+        reserved += bs
+        return (bs, prep_pool.submit(prepare, bs)) if prep_pool is not None else (bs, bs)
+
+    def resolve(pending):
+        bs, work = pending
+        return bs, (work.result() if prep_pool is not None else prepare(work))
 
     stats_path = out_root / "scene_stats.txt"
     results = []
     candidates = 0
     round_idx = 0
-    with open(stats_path, "w") as stats:
-        stats.write(f"# target={spec.target}\tocclusion_thresh={OCCLUSION_THRESH:.2f}"
-                    f"\tseed={seed}\tnum_worlds={num_worlds}\n")
-        stats.write("# scene\toccluded_fraction\toccluder\tcandidate\tsurrounders\n")
-        stats.flush()
+    write_futures = []  # (SceneResult, Future) for async writes; drained before the footer
 
-        while len(results) < n_scenes and candidates < max_candidates:
-            round_idx += 1
-            good_before = len(results)
-            bs = min(num_worlds, max_candidates - candidates)
+    prep_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="prep") if prefetch else None
+    write_pool = (ThreadPoolExecutor(max_workers=max(1, write_workers), thread_name_prefix="write")
+                  if async_writes else None)
 
-            # 1. Sample bs independent candidate scenes.
-            batch, metas = [], []
-            for _ in range(bs):
-                placements, occluder, surrounders, stacked = _sample_placements(spec, rng, table)
-                batch.append(placements)
-                metas.append((occluder, surrounders, stacked))
-            candidates += bs
+    try:
+        with open(stats_path, "w") as stats:
+            stats.write(f"# target={spec.target}\tocclusion_thresh={OCCLUSION_THRESH:.2f}"
+                        f"\tseed={seed}\tnum_worlds={num_worlds}\n")
+            stats.write("# scene\toccluded_fraction\toccluder\tcandidate\tsurrounders\n")
+            stats.flush()
 
-            # 2. Allocate every world and settle them together.
-            model, indices = _build_batched_model(table, batch)
-            state, settled, qd = _settle_batched(model)
-            masses = model.body_mass.numpy()
+            pending = make_pending()
+            while pending is not None and len(results) < n_scenes:
+                round_idx += 1
+                good_before = len(results)
+                bs, (batch, metas, builder, indices) = resolve(pending)
+                candidates += bs
 
-            # 3. Resting-contact query: tighten the margin and re-collide once for the batch.
-            model.shape_contact_margin.fill_(STACK_CONTACT_MARGIN)
-            contacts = model.collide(state)
+                # 1. Finalize (GPU upload) and settle every world together. The settle captures
+                #    a CUDA graph, and graph capture tolerates NO concurrent GPU work anywhere in
+                #    the process — even the prep worker's first Warp call (which binds a CUDA
+                #    context for that thread) would corrupt it. resolve() above already waited for
+                #    the in-flight prep, so the worker is idle here; the next prep is (re)started
+                #    only AFTER the capture, in step 3.
+                model = builder.finalize()
+                state, settled, qd = _settle_batched(model)
+                masses = model.body_mass.numpy()
 
-            # 4. Batched depth renders: full scene, target-only, stacked-only (filler=target
-            #    for no-stack worlds so no world is empty; their stack gate is skipped).
-            def sel_full(w, pls, idx):
-                return [(pl.obj, settled[idx[pl.name]]) for pl in pls]
+                # 2. Resting-contact query: tighten the margin and re-collide once for the batch.
+                model.shape_contact_margin.fill_(STACK_CONTACT_MARGIN)
+                contacts = model.collide(state)
 
-            def sel_target(w, pls, idx):
-                return [(_pl_by_name(pls, target).obj, settled[idx[target]])]
+                # 3. Now that the capture is done, start the next batch's CPU prep: it overlaps
+                #    the capture-free depth renders + validation + async writes below (the batch's
+                #    slow part), and is finished by the next iteration's resolve() — so the worker
+                #    is idle again before the next settle's capture.
+                pending = make_pending() if len(results) < n_scenes else None
 
-            def sel_stacked(w, pls, idx):
-                name = metas[w][2] or target
-                return [(_pl_by_name(pls, name).obj, settled[idx[name]])]
+                # 4. Depth renders: full scene, target-only, stacked-only (filler=target for
+                #    no-stack worlds so no world is empty; their stack gate is skipped). With
+                #    merge_renders they are packed into ONE raytrace over 3*bs worlds; otherwise
+                #    rendered one pass at a time.
+                def sel_full(w, pls, idx):
+                    return [(pl.obj, settled[idx[pl.name]]) for pl in pls]
 
-            depth_full = _render_depth_batch(table, batch, settled, indices, intrinsics,
-                                             include_table=True, select=sel_full)
-            depth_tgt = _render_depth_batch(table, batch, settled, indices, intrinsics,
-                                            include_table=False, select=sel_target)
-            depth_stk = _render_depth_batch(table, batch, settled, indices, intrinsics,
-                                            include_table=False, select=sel_stacked)
+                def sel_target(w, pls, idx):
+                    return [(_pl_by_name(pls, target).obj, settled[idx[target]])]
 
-            # 5. Per-world gates; write each passer as the next sceneNNN.
-            for w in range(bs):
-                if len(results) >= n_scenes:
-                    break
-                frac = _validate_world(w, target, batch, metas, settled, qd, indices, table,
-                                       model, contacts, depth_full, depth_tgt, depth_stk, max_depth)
-                if frac is None:
-                    continue
-                occluder, surrounders, _ = metas[w]
-                name = f"scene{start_index + len(results):03d}"
-                paths = _write_artifacts(out_root / name, name, table, batch[w], settled,
-                                         indices[w], masses, occluder, surrounders, spec.target)
-                results.append(SceneResult(name, spec.target, occluder, surrounders, frac,
-                                           candidates, paths))
-                print(f"[{name}] occluder={occluder} surrounders={surrounders} "
-                      f"occluded={frac:.2f} candidate={candidates}")
-                stats.write(f"{name}\t{frac:.4f}\t{occluder}\t{candidates}\t{','.join(surrounders)}\n")
-                stats.flush()
+                def sel_stacked(w, pls, idx):
+                    name = metas[w][2] or target
+                    return [(_pl_by_name(pls, name).obj, settled[idx[name]])]
 
-            # 6. Release this batch's GPU objects before the next one.
-            del model, state, contacts, depth_full, depth_tgt, depth_stk
-            gc.collect()
+                passes = [(True, sel_full), (False, sel_target), (False, sel_stacked)]
+                if merge_renders:
+                    depth_full, depth_tgt, depth_stk = _render_depth_passes(
+                        table, batch, settled, indices, intrinsics, passes)
+                else:
+                    depth_full, depth_tgt, depth_stk = (
+                        _render_depth_passes(table, batch, settled, indices, intrinsics, [p])[0]
+                        for p in passes)
 
-            print(f"[round {round_idx}] settled {bs} worlds, kept {len(results) - good_before} "
-                  f"-> {len(results)}/{n_scenes} scenes ({candidates} candidates tried)")
+                # 5. Per-world gates; write each passer as the next sceneNNN (writes go async).
+                #    settled/masses are fresh host arrays per batch and the placements are
+                #    read-only, so a write future can outlive this iteration safely.
+                for w in range(bs):
+                    if len(results) >= n_scenes:
+                        break
+                    frac = _validate_world(w, target, batch, metas, settled, qd, indices, table,
+                                           model, contacts, depth_full, depth_tgt, depth_stk, max_depth)
+                    if frac is None:
+                        continue
+                    occluder, surrounders, _ = metas[w]
+                    name = f"scene{start_index + len(results):03d}"
+                    sr = SceneResult(name, spec.target, occluder, surrounders, frac, candidates, {})
+                    write_args = (out_root / name, name, table, batch[w], settled,
+                                  indices[w], masses, occluder, surrounders, spec.target)
+                    if write_pool is not None:
+                        write_futures.append((sr, write_pool.submit(_write_artifacts, *write_args)))
+                    else:
+                        sr.paths = _write_artifacts(*write_args)
+                    results.append(sr)
+                    print(f"[{name}] occluder={occluder} surrounders={surrounders} "
+                          f"occluded={frac:.2f} candidate={candidates}")
+                    stats.write(f"{name}\t{frac:.4f}\t{occluder}\t{candidates}\t{','.join(surrounders)}\n")
+                    stats.flush()
 
-        yield_pct = len(results) / candidates if candidates else 0.0
-        stats.write(f"# saved {len(results)}/{n_scenes} good scenes from {candidates} "
-                    f"candidates (yield {yield_pct:.1%})\n")
+                # 6. Release this batch's GPU objects before the next one.
+                del model, state, contacts, depth_full, depth_tgt, depth_stk
+                gc.collect()
+
+                print(f"[round {round_idx}] settled {bs} worlds, kept {len(results) - good_before} "
+                      f"-> {len(results)}/{n_scenes} scenes ({candidates} candidates tried)")
+
+            # Drain async writes: surface each scene's paths (and any write exception) here.
+            for sr, fut in write_futures:
+                sr.paths = fut.result()
+
+            yield_pct = len(results) / candidates if candidates else 0.0
+            stats.write(f"# saved {len(results)}/{n_scenes} good scenes from {candidates} "
+                        f"candidates (yield {yield_pct:.1%})\n")
+    finally:
+        if prep_pool is not None:
+            prep_pool.shutdown(wait=True, cancel_futures=True)
+        if write_pool is not None:
+            write_pool.shutdown(wait=True)
 
     print(f"\nSaved {len(results)}/{n_scenes} good scenes from {candidates} candidates in {out_root}")
     print(f"Stats written to {stats_path}")
