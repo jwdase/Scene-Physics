@@ -31,14 +31,14 @@ class ImportanceSampler:
         obj.propose(self.state, likelihood)
 
         # Get likelihood function
-        likelihood = self.likelihood_fn.physics(self.state)
+        likelihood = self.likelihood_fn.physics(self.state, self.objects)
 
         return likelihood
     
     def gibb_sample(self, iterations):
         """Gibbs Sample over all objects in the scene"""
 
-        likelihood = self.likelihood_fn.physics(self.state)
+        likelihood = self.likelihood_fn.physics(self.state, self.objects)
 
         for i in range(iterations):
             obj = self.objects.get_random()

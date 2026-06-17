@@ -8,14 +8,24 @@ Scene-Physics investigates whether probabilistic models can reconstruct 3D scene
 
 ## Running Scripts
 
-The active workflow is driven by `simulation/sim_sampling.py`. Run from `src/scene_physics/` using `uv run`:
+The active workflow is driven by `simulation/sim_sampling.py`. Run from `src/scene_physics/` using `uv run`, passing an optional scene name (defaults to `scene002`):
 
 ```bash
 cd src/scene_physics
-uv run simulation/sim_sampling.py
+uv run simulation/sim_sampling.py [scene_name]      # e.g. scene005
 ```
 
-Scenes are loaded from `simulation/scene01/data/*.usdc`. Priors are loaded from `simulation/scene01/data/scene01_priors.json`. Outputs (rendered point clouds, etc.) are written under `simulation/scene01/results/` — that directory must exist before running.
+The `__main__` block resolves everything from a single `scene_name` under `<repo>/resources/generated_scenes/<scene_name>/`. The path is anchored to the script (`Path(__file__).resolve().parents[3]`), so it is cwd-independent:
+
+| Input | Path (relative to the scene dir) |
+|-------|----------------------------------|
+| Scene USD  | `data/<scene>_physics.usdc` |
+| Priors     | `data/<scene>_modified_priors.json` |
+| Truth      | `data/<scene>_truth.json` |
+| Makeup     | `data/<scene>_makeup.json` |
+| Output dir | `results/` (pre-created by the generator) |
+
+`NUM_WORLDS` (default 15) and `NUM_EPOCHS` (default 50) are read from the environment. Outputs (point cloud, target/likelihood plots, `sampling.txt`, `final_world.usdc`) land under `results/`. The generated dataset is **not** checked into git — generate it first (see *Scene Dataset Generation*) or copy a dataset into `resources/generated_scenes/`.
 
 Dev tooling (run from project root):
 ```bash
@@ -32,53 +42,111 @@ uv run python -m scene_physics.data_gen.scene_gen
 
 ## Canonical Script Structure
 
-`simulation/sim_sampling.py::run_importance_sampling` is the canonical entry point. It runs five phases:
+`simulation/sim_sampling.py::run_importance_sampling(scene_usd, prior_json, truth_json, intrinsics, scene_makeup, save_dir, iterations=20)` is the canonical entry point. It runs eight phases:
+
+**Step 0 — Plot the target scene**
+```python
+plot_target_scene(truth_json, save_dir)        # scatter of truth XY → target_scene.png
+```
 
 **Step 1 — Render the ground-truth point cloud**
 ```python
 point_cloud = gen_save_point_cloud(scene_usd, intrinsics, f"{save_dir}/point_cloud.ply")
 ```
-Loads the USD scene into a single-world `ModelBuilder`, runs the camera once, saves the cloud as `.ply`.
+Loads the USD into a single-world `ModelBuilder` (+ ground plane), runs `SingleWorldCamera` once, saves the cloud as `.ply`.
 
 **Step 2 — Build the parallel worlds**
 ```python
 model, objects = build_worlds(scene_usd, scene_makeup)
 ```
-Loads the USD into a "blueprint" `ModelBuilder`, then `replicate`s it `NUM_WORLDS` times into the real builder (with a shared ground plane, Z-up). Returns the finalized `model` and an `Object_Collection` whose `Body` entries track per-world body indices via `allocs`.
+Loads the USD into a "blueprint" `ModelBuilder`, then `replicate`s it `NUM_WORLDS` times into the real builder (shared ground plane, Z-up). Returns the finalized `model` and an `Object_Collection` whose `Body` entries track per-world body indices via `allocs`.
 
 **Step 3 — Build the likelihood**
 ```python
-multi_camera = MultiWorldCamera(intrinsics, model)
-likelihood   = ParallelPhysicsLikelihood(multi_camera, point_cloud, model)
+multiCamera = MultiWorldCamera(intrinsics, model, num_worlds=NUM_WORLDS)
+likelihoodf = ParallelPhysicsLikelihood(multiCamera, point_cloud, model)
 ```
 The camera owns the `SensorTiledCamera`, ray buffer, and per-world `camera_transforms`. The likelihood owns the XPBD solver + reusable state buffers and a baseline score.
 
 **Step 4 — Insert priors on the dynamic objects**
 ```python
-objects.assign_priors(prior_json, NoDecayProposal, base_rng)
+objects.assign_priors(prior_json, ExpDecayProposal, iterations, base_rng)
 ```
-Reads per-object priors from JSON and constructs a `Proposer` (e.g. `NoDecayProposal`) on each `Dynamic` body. Static bodies are skipped.
+Reads per-object priors from JSON and constructs a `Proposer` (here `ExpDecayProposal`) on each `Dynamic` body listed in the JSON. Statics and unlisted objects are skipped.
 
-**Step 5 — Run importance sampling**
-Currently empty; the proposer/objects/model/likelihood are wired up but the loop is not yet ported into the new workflow.
+**Step 5 — Build the sampler and initialize**
+```python
+scene   = model.state()
+sampler = ImportanceSampler(objects, likelihoodf, scene, save_dir)
+sampler.initialize()                 # objects.initialize(scene): seed initial proposals
+```
+`initialize` only seeds the **Hidden** objects (places their `initial_proposal`); Observed objects keep their USD/ground-truth poses. `ImportanceSampler.__init__` opens `save_dir/sampling.txt` and writes a header.
 
-## Object Taxonomy (`properties/shapes.py`)
+**Step 6 — Run Gibbs importance sampling**
+```python
+sampler.gibb_sample(iterations=iterations)
+```
+Each iteration picks a random **Hidden** object (`objects.get_random()`), proposes a new pose for it (`obj.propose`), re-scores all worlds via `physics(scene, self.objects)`, and logs `iteration,object,max_likelihood`.
 
-`Scene_Makeup` partitions named objects into three roles:
+**Step 7 — Feed truth + generate plots**
+```python
+objects.assign_correct(truth_json)   # attaches Body.correct from truth
+sampler.gen_plots(save_dir)          # max_likelihood.png, avg_likelihood.png
+objects.gen_plots(save_dir)          # per-Hidden: XY scatter, std schedules, *_positions.npy, *_best.txt
+```
+
+**Step 8 — Build the final world and save**
+```python
+build_final_world(scene_usd, objects, save_dir)   # repose USD at each Hidden's best pose → final_world.usdc
+```
+
+Returns `(scene, model, likelihoodf)`.
+
+## Active Sampling-Path File Map
+
+What each file on the `sim_sampling` path is responsible for, and its key public surface:
+
+| File | Responsibility | Key symbols |
+|------|----------------|-------------|
+| `simulation/sim_sampling.py` | Entry point + orchestration; `__main__` resolves a scene name → paths, builds `Scene_Makeup`, calls `run_importance_sampling`. | `run_importance_sampling(...)`, `build_worlds`, `NUM_WORLDS`, `NUM_EPOCHS` |
+| `properties/structs.py` | Scene roster + role partition; dict-like body container. | `Scene_Makeup(static, observed, hidden)`, `Object_Collection`, `object_collection(model, makeup, num_worlds)` |
+| `properties/shapes.py` | Per-body taxonomy + per-body state/IO (proposals, best score, plots). | `Body`, `Static`, `Dynamic`, `Observed`, `Hidden` |
+| `sampling/proposals.py` | Prior parsing + proposal kernels + std schedules. | `Prior`, `Proposer`, `XYProposer`, `XYZQProposer`, `NoDecayProposal`, `ExpDecayProposal` |
+| `sampling/importance.py` | The Gibbs importance-sampling loop + likelihood logging/plots. | `ImportanceSampler(objects, likelihood, state, save_dir)` |
+| `likelihood/likelihoods.py` | Scoring: visual `still` + composite `physics` (forward-sim). | `ParallelPhysicsLikelihood`, `still`, `physics`, `run_simulation` |
+| `likelihood/likelihoods_functions.py` | Point-cloud match kernels. | `compute_likelihood_score`, `compute_likelihood_score_batch` |
+| `visualization/camera.py` | Depth / point-cloud rendering wrappers. | `Camera`, `SingleWorldCamera`, `MultiWorldCamera`, `look_at_transform` |
+| `configs/camera.py` | Camera intrinsics + the shared viewpoint. | `CameraIntrinsics`, `default_camera` |
+| `configs/likely.py` | Composite-likelihood weights. | `LAMBDA_POINT / PENETRATION / MOVEMENT / ROT` |
+| `configs/solver.py` | Shared XPBD / contact defaults. | `GRAVITY`, `DENSITY`, `SOLVER_ITERS`, `SUBSTEPS`, `DT` |
+| `utils/plots.py` | GT point cloud, target-scene plot, final-world export. | `gen_save_point_cloud`, `plot_target_scene`, `build_final_world` |
+
+### Input data files (per scene)
+
+- **`<scene>_physics.usdc`** — settled layout USD (`add_usd`-readable). The table is a static collider, so only dynamics become bodies in `model.body_key`.
+- **`<scene>_makeup.json`** — `{"static": [...], "observed": [...], "hidden": [...], "occluder": ..., "target": ...}`. `sim_sampling` reads only `static`/`observed`/`hidden` into `Scene_Makeup`.
+- **`<scene>_modified_priors.json`** — per dynamic object, the prior schema in *Priors* below. A **hand-edited copy** of the generator's `<scene>_priors.json` (same schema); nothing generates the `_modified_` variant automatically.
+- **`<scene>_truth.json`** — `{name: [x,y,z,qx,qy,qz,qw]}` settled poses; used for the target-scene plot and `assign_correct` (the red truth marker on the per-object XY plots).
+
+## Object Taxonomy (`properties/structs.py` + `properties/shapes.py`)
+
+`Scene_Makeup` (in `properties/structs.py`) partitions named objects into three roles:
 
 | Class | Role |
 |-------|------|
 | `Static`   | Kinematic; no proposer assigned |
-| `Observed` | Dynamic; visible in the GT render |
-| `Hidden`   | Dynamic; not directly visible, sampled via physics |
+| `Observed` | Dynamic; visible in the GT render, kept at its USD pose |
+| `Hidden`   | Dynamic; not directly visible, sampled via importance sampling |
 
-`Object_Collection` is a dict-like container of `Body` instances. Each `Body` carries `name`, `allocs` (numpy array of body indices across replicated worlds), and — for `Dynamic` bodies — a `prior` and `proposer` after `assign_priors` runs.
+The body classes (`Body`, `Static`, `Dynamic`, `Observed`, `Hidden`) live in `properties/shapes.py`. Each `Body` carries `name`, `allocs` (numpy array of this object's body index in every replicated world), `num_worlds`, and `correct` (filled by `assign_correct`). `Dynamic` adds `prior`, `proposer`, a running `best = (likelihood, pose)`, and a `plots` history; its `initialize` / `propose` read `state.body_q`, overwrite this object's `allocs` rows with new proposals, and write the array back as a `wp.array`.
 
-`object_collection(model, scene_makeup)` walks `model.body_key`, takes `name = body_name.split('/')[-1]`, and asserts the name is in `scene_makeup`. **Caveat:** `add_ground_plane()` in `build_worlds` may add a ground body whose key is not in `scene_makeup` and will trip the assert. If you hit this, either skip non-makeup names in the loop or include the ground key in `Scene_Makeup.static`.
+`Object_Collection` (in `properties/structs.py`) holds `objects: dict[name, Body]` and `dynamic: list` (populated at `initialize` with the **Hidden** objects only — those are what `get_random` samples). Key methods: `assign_priors(prior_json, proposer_cls, iterations, rng)`, `assign_correct(truth_json)`, `initialize(state)`, `get_random()`, `gen_plots(save_dir)`, `finalize(model)`.
 
-## Priors (`scene01/data/scene01_priors.json`)
+`object_collection(model, scene_makeup, num_worlds)` walks `model.body_key`, takes `name = body_name.split('/')[-1]`, asserts the name is in `scene_makeup`, constructs the right subclass with `num_worlds`, appends each world's body index via `.add(i)`, then `finalize`s (turns each `allocs` list into a numpy array). **Caveat:** for generated scenes the table is a static collider (not a body) and the `add_ground_plane()` in `build_worlds` adds no named body, so only dynamics appear in `model.body_key` and every name is in the makeup — the assert won't trip. It *will* trip on any USD that contains a body absent from `Scene_Makeup`; add the offending name to a role or skip it.
 
-Per-object priors are loaded from JSON. Each entry has the shape:
+## Priors (`<scene>/data/<scene>_modified_priors.json`)
+
+`sim_sampling` loads `<scene>_modified_priors.json` — a hand-edited copy of the generator's `<scene>_priors.json` (identical schema; the `_modified_` file is where you tweak means / bounds / stds before a run). Each entry has the shape:
 
 ```json
 {
@@ -96,59 +164,78 @@ Per-object priors are loaded from JSON. Each entry has the shape:
 
 ## Proposer (`sampling/proposals.py`)
 
-- `Proposer(rand_seed, prior)` — base class. Holds `self.rng`, `self._cur_pos_std`, `self._cur_rot_std`. Subclasses implement `_update_pos_std` / `_update_rot_std` for scheduling.
-- `NoDecayProposal(Proposer)` — fixed std (no decay).
-- `initial_proposal(num_worlds)` → `(num_worlds, 7)` body_q rows. Row 0 is the prior's mean transform; rows `[1:]` add Gaussian position noise and an axis-angle rotation perturbation. Bounds clipped via `_apply_bounds`.
-- `propose(positions, likelihood)` → `(n, 7)` particle-filter resample. Row 0 keeps the argmax; rows `[1:]` are sampled from `positions` weighted by `likelihood`, then perturbed.
+`Prior(json_dict)` parses one prior entry (`position` 7-vec, `pos_std`/`rot_std`, `x/y_min/max`); `Prior.xform` returns the 7-vector mean transform.
 
-`_apply_bounds` clips the X and Y columns to `prior.x_min/max`, `prior.y_min/max`. This is the table-top plane (Z is height in the Z-up convention).
+`Proposer(rand_seed, num_worlds, prior, iterations)` — base class. Holds `self.rng`, `num_worlds`, `iterations`, `_cur_pos_std`/`_cur_rot_std` (seeded from the prior), and records the std schedule for plotting. Subclasses implement `initial_proposal()` / `propose()` and the schedule hooks `_update_pos_std` / `_update_rot_std` (run via `_update()` after each proposal). `_apply_bounds` clips the X and Y columns to `prior.x_min/max`, `prior.y_min/max` — the table-top plane (Z is height in Z-up).
+
+Two proposal **geometries**:
+- `XYProposer` — perturbs **only X/Y** (`_cur_rot_std` forced to 0; rotation untouched). `initial_proposal()` → `(num_worlds, 7)`: row 0 = prior mean, rows `[1:]` add Gaussian XY noise. `propose(positions, weights)` → keep argmax in row 0, resample rows `[1:]` from `positions` by `weights` (particle filter), add XY noise.
+- `XYZQProposer` — full 6-DoF: perturbs XYZ plus an axis-angle rotation (`_gen_rotations`). Its `propose` builds rank-based weights internally (`argsort` ranks → normalized) before resampling.
+
+Two **schedules** (both subclass `XYProposer`):
+- `NoDecayProposal` — fixed std.
+- `ExpDecayProposal` — multiplies the stds by `0.5 ** (NUM_HALVING / iterations)` each step (≈ `NUM_HALVING=2` halvings over the run). **This is the proposer `sim_sampling.py` uses.**
+
+Note `initial_proposal()` now takes **no argument** (`num_worlds` is stored on the proposer); `propose(positions, weights)` takes the current per-world poses and a `(num_worlds,)` weight/likelihood vector.
 
 ## Likelihood (`likelihood/likelihoods.py`)
 
-`ParallelPhysicsLikelihood(camera, target_point_cloud, model, ...)` exposes two scoring modes:
+`ParallelPhysicsLikelihood(camera, target_point_cloud, model, ...)`:
 
-- `still(scene)` — render `scene` once, return `(num_worlds,)` scores − `baseline_score`.
-- `physics(scene)` — forward-sim `frames` steps of XPBD with `substeps` per frame; snapshot `body_q` every `eval_every` frames; replay each snapshot through the camera; return `(num_worlds,)` averaged scores − `baseline_score`.
+- `still(scene)` — render `scene` once, return `(num_worlds,)` point-cloud scores − `baseline_score`. `baseline_score = compute_likelihood_score(target, target)` (self-comparison), so `still` scores are *deltas* from a perfect match.
+- `run_simulation(scene)` — forward-sim `frames`×`substeps` XPBD steps (ping-pong states), return the settled state.
+- `physics(scene, object_collection)` — the **composite rank likelihood**. It ranks worlds on four factors, normalizes each rank vector, and returns the weighted sum:
+  - `sim` — `still` visual match (higher = better),
+  - `pen` — initial interpenetration from `_get_penetration` (lower = better; **currently a stub returning zeros**, so this factor is uniform/inert),
+  - `disp` — total L2 displacement of all `Dynamic` bodies across `run_simulation` (lower = more physically stable),
+  - `rot` — total quaternion rotation of all `Dynamic` bodies across `run_simulation`.
 
-`baseline_score` is `compute_likelihood_score(target, target)` (self-comparison), so the returned scores are *deltas* from the perfect match.
+  Combined as `LAMBDA_POINT·sim + LAMBDA_PENETRATION·pen + LAMBDA_MOVEMENT·disp + LAMBDA_ROT·rot`, with the `LAMBDA_*` weights from `configs/likely.py` (all `1` today). Intuition: a world that both looks right **and** barely moves/rotates when simulated forward is the most plausible reconstruction. Because the factors are combined by **rank** (not `exp(score)`), a smooth penalty only bites when it changes ordering — see the Design Note caveat.
 
-## Camera (`simulation/sim_sampling.py`)
+## Camera (`visualization/camera.py`; intrinsics in `configs/camera.py`)
 
-`SingleWorldCamera` and `MultiWorldCamera` both extend a base `Camera`. Both wrap `SensorTiledCamera` and build a `(1, num_worlds)` `camera_transforms` so every parallel world uses the same viewpoint.
+`Camera` is the base: it wraps a `SensorTiledCamera`, computes pinhole rays, and builds a `(1, num_worlds)` `camera_transforms` so every world shares the viewpoint. `SingleWorldCamera(intrinsics, model)` (num_worlds=1, the GT render) and `MultiWorldCamera(intrinsics, model, num_worlds)` (batched render) override `render`.
 
-`CameraIntrinsics(width, height, fov_degree, max_depth, eye, target, up)` is a dataclass; defaults are Z-up with `eye=(0, -1.5, 1.5)`, `target=(0,0,0)`, `up=(0,0,1)`.
+`CameraIntrinsics(width, height, fov_degree, max_depth=4.0, eye, target, up)` lives in `configs/camera.py`; `default_camera` is 640×480, fov 60°, Z-up with `eye=(0,-1.5,1.5)`, `target=(0,0,0)`, `up=(0,0,1)`. `configs/camera.py` is the **single source of truth** for the viewpoint, shared by the dataset generator's occlusion check and the sampling run (it also has `camera_to_dict` / `camera_from_dict` / `save_camera_config` / `load_camera_config` JSON helpers).
 
 ## Key Conventions
 
-- **Up axis**: Z-up. `eye=(0, -1.5, 1.5)` looks from −Y at the origin. The table top is the XY plane; objects sit at `z ≈ 0.75`.
+- **Up axis**: Z-up. `eye=(0, -1.5, 1.5)` looks from −Y at the origin. The table top is the XY plane; objects rest on it (height varies with the table AABB).
 - **Quaternions**: XYZW ordering. `body_q` rows are `[x, y, z, qx, qy, qz, qw]`.
-- **Static bodies**: `density=0.0` (`Still_Material`) makes Newton treat the body as kinematic.
-- **GPU transfers**: use `jnp.from_dlpack(warp_array)` — never `.numpy()` then back to JAX.
-- **Working directory**: always run from `src/scene_physics/`. Relative paths in `__main__` (e.g. `scene01/data/...`) resolve from there.
+- **Static bodies**: dynamics settle with `density=DENSITY`; statics are colliders, not bodies (the table is added via `add_shape_box`/mesh, not as a dynamic body).
+- **GPU transfers**: prefer `jnp.array(...)` / DLPack over round-tripping through `.numpy()`. The per-body proposal path does go through numpy (`Dynamic._warp_to_numpy`/`_numpy_to_warp`) because the proposers are numpy/scipy.
+- **Working directory**: always run from `src/scene_physics/`. `sim_sampling.py::__main__` resolves scene paths from an **absolute** root anchored to the script (`Path(__file__).resolve().parents[3]`), so it no longer depends on cwd — but `data_gen` and the dev tooling still assume `src/scene_physics/`.
 
 ## Architecture Diagram
 
 ```
-gen_point_cloud(scene_usd)            # single-world ground-truth render
+gen_save_point_cloud(scene_usd, intrinsics)        # single-world ground-truth render
     └── ModelBuilder + add_ground_plane + add_usd
     └── SingleWorldCamera.render → (H,W,3) point cloud → save .ply
 
 build_worlds(scene_usd, scene_makeup)
     ├── blueprint = ModelBuilder().add_usd(...)
-    └── builder.replicate(blueprint, NUM_WORLDS, spacing=0)
+    └── builder.add_ground_plane(); builder.replicate(blueprint, NUM_WORLDS, spacing=0)
          └── model = builder.finalize()
-         └── object_collection(model, scene_makeup)
-              └── walks model.body_key, dispatches Static/Observed/Hidden
+         └── object_collection(model, scene_makeup, NUM_WORLDS)
+              └── walks model.body_key → Static / Observed / Hidden
 
 ParallelPhysicsLikelihood(MultiWorldCamera, target_pc, model)
-    ├── SolverXPBD + state buffers + render_state
-    └── baseline_score = score(target, target)
+    ├── SolverXPBD + ping-pong state buffers
+    ├── still(scene)            → visual match
+    └── physics(scene, objects) → rank-composite (visual + penetration + displacement + rotation)
 
-Object_Collection.assign_priors(prior_json, NoDecayProposal, rng)
+Object_Collection.assign_priors(prior_json, ExpDecayProposal, iterations, rng)
     └── for each name in JSON:
-         └── Dynamic.set_proposer(child_rng, prior_dict, NoDecayProposal)
+         └── Dynamic.set_proposer(child_rng, prior_dict, ExpDecayProposal, iterations)
               ├── self.prior    = Prior(prior_dict)
-              └── self.proposer = NoDecayProposal(child_rng, self.prior)
+              └── self.proposer = ExpDecayProposal(child_rng, num_worlds, prior, iterations)
+
+ImportanceSampler(objects, likelihood, model.state(), save_dir)
+    ├── initialize()              → seed Hidden objects' initial proposals
+    └── gibb_sample(iterations)   → pick random Hidden, propose, re-score, log
+
+build_final_world(scene_usd, objects, save_dir)    → repose USD at each Hidden's best → final_world.usdc
 ```
 
 ---
@@ -252,42 +339,39 @@ The table is a static collider, so it is **not** in `model.body_key` (only dynam
 
 ## Legacy Code
 
-The following files are **legacy** under the new workflow and are not on the active path. They reference symbols that no longer exist (`Parallel_Mesh`, `Parallel_Static_Mesh`, `SixDOFProposal`, `allocate_worlds`, `build_worlds` from `utils/setup.py`) and will not import as-is. Either rewrite against the new API or archive:
+Most of the files previously listed here were **deleted** in the package reorg — `sampling/parallel_mh.py`, `simulation/sampling.py`, `utils/setup.py`, `utils/parallel_builder.py`, and `visualization/scene.py` no longer exist. `sampling/__init__.py` and `properties/__init__.py` are now empty (no broken re-exports), so the import errors documented in earlier versions are gone.
 
-- `sampling/parallel_mh.py` — old `ImportanceSampling` class with `run_sampling_linear_print` / `run_sampling_gibbs`. References undefined `SixDOFProposal`. The new sampling loop has not yet been ported here.
-- `simulation/sampling.py` — uses old `allocate_worlds` / `build_worlds`.
-- `simulation/simulation.py` — older single-script entry point.
-- `utils/setup.py` — `build_worlds(worlds, objects)` over the old object taxonomy.
-- `utils/parallel_builder.py` — `allocate_worlds`.
-- `visualization/scene.py` — pyvista-based viewer using `Parallel_Mesh` types.
-
-Don't import these from new code. The `scene_physics.sampling` package's `__init__.py` only re-exports `ImportanceSampling`; instantiating it currently fails because of the missing `SixDOFProposal`.
+Still present but **not** on the importance-sampling path:
+- `simulation/simulation.py` — the re-simulation **viewer**. Loads a scene USD and steps XPBD with the dataset's solver settings (imported from `data_gen.scene_gen` / `configs/solver.py`), recording a `.usdc`. Driven by `simulation/view_all_scenes.sh` and `run_all_scenes.sh`. ⚠️ It re-simulates the thin table mesh (no box collider) — see the data_gen note on table tunnelling; use it to *view*, not to trust re-settled poses.
+- `visualization/blender/*`, `visualization/render_pipeline.py`, `visualization/segmentation.py`, `visualization/blender_runner.py`, `visualization/newton_projection.py` — the Blender stimulus-rendering pipeline (separate workflow; not imported by `sim_sampling`).
 
 ---
 
 ## Known Issues / Next Steps
 
 **Still open**
-- **Step 5 unimplemented** — `run_importance_sampling` ends after `assign_priors`; the actual sampling loop (call `proposer.initial_proposal`, score with `likelihood.still` / `likelihood.physics`, resample with `proposer.propose`) is not yet wired up.
-- **Ground-plane assertion** — `object_collection` may assert on a ground body name that isn't in `Scene_Makeup`. Confirm by printing `model.body_key` after `build_worlds`.
-- **Coordinate convention in `_apply_bounds`** — clips X and Y, which is correct for Z-up table-top. Confirm priors `y_max/min` match the actual Y extent of the table.
-- **No convergence criterion** — the planned loop will need an iteration cap or a stop rule.
+- **Penetration term is a stub** — `_get_penetration` returns `np.zeros(num_worlds)`, so the `LAMBDA_PENETRATION` factor in the composite is uniform (inert). Implement the sampled-volume metric (see Design Note).
+- **Rank-based composite flattens magnitudes** — `physics` and `XYZQProposer.propose` weight by rank, not `exp(score)`, so a smooth penalty only changes the result when it changes ordering.
+- **`Experiment` dataclass unused** — declared in `sim_sampling.py` but never referenced.
+- **`<scene>_modified_priors.json` is hand-authored** — `sim_sampling` reads the `_modified_` file, but only `<scene>_priors.json` is generated; copy/rename and edit before a run or it `FileNotFoundError`s.
+- **Coordinate convention in `_apply_bounds`** — clips X and Y, correct for the Z-up table-top. Confirm priors `x/y_min/max` match the table's actual XY extent.
+- **No convergence criterion** — `gibb_sample` runs a fixed `iterations`; no stop rule.
 - **No tests** despite `pytest` being a dev dependency. Minimum target: prior JSON parse, `Object_Collection.assign_priors` smoke test, likelihood shape, proposer shape.
-- **Output directory** — `gen_save_point_cloud` writes to `{save_dir}/point_cloud.ply` and will raise `FileNotFoundError` if the parent doesn't exist. Either create it in the script or document it in the run instructions.
 
-**Recently fixed**
-- `sampling/__init__.py` — removed broken `from .proposals import SixDOFProposal` re-export.
-- `properties/shapes.py` — typed `rng` as `np.random.Generator` (was `np.Generator`).
-- `proposals.py::Prior` — `pos_y/z` and `quat_x/y/z/w` now indexed correctly.
-- `proposals.py::Proposer.initial_proposal` — uses `np.tile` (was `np.repeat`, which flattened).
-- `proposals.py::Proposer.propose` — `self.rng.choice` resamples row indices then gathers, instead of flattening the 2-D array.
-- Unused imports cleaned across `material.py`, `kernels/image_process.py`, `visualization/scene.py`, `proposals.py`, `shapes.py`.
+**Recently changed**
+- **Step 5 is now implemented** — `ImportanceSampler` (`sampling/importance.py`) + the Gibbs loop are wired into `run_importance_sampling`; the run also plots the target scene, attaches truth via `assign_correct`, and exports `final_world.usdc`.
+- **Package reorg** — `CameraIntrinsics`/`default_camera` → `configs/camera.py`; the `Camera`s → `visualization/camera.py`; `Scene_Makeup`/`Object_Collection` → `properties/structs.py`; point-cloud/plot/final-world helpers → `utils/plots.py`; XPBD/contact defaults → `configs/solver.py`; composite weights → `configs/likely.py`.
+- **Proposers expanded** — `XYProposer` / `XYZQProposer` geometries split from the `NoDecayProposal` / `ExpDecayProposal` schedules; `initial_proposal()` no longer takes `num_worlds`; `object_collection` now takes `num_worlds`.
+- **Likelihood is now composite** — `physics` returns a rank-combined visual + penetration + displacement + rotation score (see *Likelihood* and the Design Note).
+- **`ImportanceSampler` passes the collection to `physics`** — both call sites now use `physics(self.state, self.objects)`, matching the composite signature (was a one-arg call that raised `TypeError`).
 
 ---
 
-## Design Note: Composite Likelihood + Volume-Based Penetration Term (planned, not yet implemented)
+## Design Note: Composite Likelihood + Volume-Based Penetration Term (partially implemented)
 
-**Goal.** Today `ParallelPhysicsLikelihood` returns a single purely-visual `(num_worlds,)` score (3DP3 point-cloud match − baseline). The plan is to make it a **composite likelihood** — a weighted product of "expert" factors, summed in log space:
+**Status (`seg_likely`).** The composite is now **partially built**: `ParallelPhysicsLikelihood.physics` already combines four rank-normalized factors (visual match, penetration, forward-sim displacement, forward-sim rotation) with the `LAMBDA_*` weights in `configs/likely.py`. What remains is the **penetration magnitude itself** — `_get_penetration` is a stub returning zeros, so the sampled-volume term described below is the missing piece. (The current combine is by rank, not log-space product; the caveat about ranks flattening magnitudes still applies.)
+
+**Goal.** Originally `ParallelPhysicsLikelihood` returned a single purely-visual `(num_worlds,)` score (3DP3 point-cloud match − baseline). The composite makes it a weighted combination of "expert" factors — conceptually a product summed in log space:
 
 > log L_c(world) = β_v · log L_visual(world) + β_p · log L_phys(world)
 
