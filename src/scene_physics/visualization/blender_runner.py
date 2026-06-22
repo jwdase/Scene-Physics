@@ -35,7 +35,16 @@ def run_script(
 ) -> subprocess.CompletedProcess:
     """Run blender/<script_name> headless with trailing `-- args`."""
     script = BLENDER_DIR / script_name
-    cmd = [blender_bin(), "--background", "--python", str(script), "--", *args]
+    # --python-exit-code: without it Blender exits 0 even when the script raises an
+    # unhandled exception, so a crash masquerades downstream as a missing-output
+    # file. Make any script-side exception a non-zero rc we actually catch below.
+    cmd = [
+        blender_bin(),
+        "--background",
+        "--python-exit-code", "1",
+        "--python", str(script),
+        "--", *args,
+    ]
     proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
     if proc.returncode != 0:
         raise RuntimeError(

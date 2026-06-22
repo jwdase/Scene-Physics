@@ -109,3 +109,33 @@ MATERIAL_SPECS: dict[str, dict] = {
     "bee": {"base_color": (0.55, 0.80, 0.10, 1), "roughness": 0.45},     # palette 04 chartreuse
     "heart": {"base_color": (0.95, 0.35, 0.60, 1), "roughness": 0.40},   # palette 12 pink
 }
+
+
+def _base_key(name: str) -> str | None:
+    """Resolve a scene object name to its MATERIAL_SPECS key.
+
+    Scene objects are named ``<base>_<instance>`` (e.g. ``coffeemug_008``) and may
+    carry a ``_ref`` duplicate marker; the specs are keyed by ``<base>`` only. Match
+    exactly first, else fall back to the longest spec key the name extends with an
+    underscore -- "longest" so e.g. ``f10_apple_iphone_4_006`` resolves to
+    ``f10_apple_iphone_4`` rather than a shorter accidental prefix.
+    """
+    if name in MATERIAL_SPECS:
+        return name
+    return max(
+        (k for k in MATERIAL_SPECS if name.startswith(k + "_")),
+        key=len,
+        default=None,
+    )
+
+
+def has_spec(name: str) -> bool:
+    """True if `name` (instance or `_ref` duplicate) maps to a hand-tuned spec."""
+    return _base_key(name) is not None
+
+
+def spec_for(name: str) -> dict:
+    """Material spec for a scene object, resolving instance/`_ref` suffixes to the
+    base object's spec; falls back to DEFAULT (flat gray) for unknown objects."""
+    base = _base_key(name)
+    return MATERIAL_SPECS[base] if base is not None else DEFAULT
