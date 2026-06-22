@@ -123,10 +123,71 @@ What each file on the `sim_sampling` path is responsible for, and its key public
 
 ### Input data files (per scene)
 
-- **`<scene>_physics.usdc`** — settled layout USD (`add_usd`-readable). The table is a static collider, so only dynamics become bodies in `model.body_key`.
-- **`<scene>_makeup.json`** — `{"static": [...], "observed": [...], "hidden": [...], "occluder": ..., "target": ...}`. `sim_sampling` reads only `static`/`observed`/`hidden` into `Scene_Makeup`.
-- **`<scene>_modified_priors.json`** — per dynamic object, the prior schema in *Priors* below. A **hand-edited copy** of the generator's `<scene>_priors.json` (same schema); nothing generates the `_modified_` variant automatically.
-- **`<scene>_truth.json`** — `{name: [x,y,z,qx,qy,qz,qw]}` settled poses; used for the target-scene plot and `assign_correct` (the red truth marker on the per-object XY plots).
+The examples below all describe **one** illustrative scene — hidden target `square_wood_block`, occluder `jug04`, surrounders `vase_05` / `coffeemug` / `orange` / `b03_loafbread` (the last dropped onto the block as the resting-contact probe). Values are illustrative.
+
+- **`<scene>_physics.usdc`** — settled layout USD (`add_usd`-readable). The table is a static collider, so only dynamics become bodies in `model.body_key`. On disk it is the binary USD-crate format; the USDA-equivalent structure is:
+  ```usda
+  #usda 1.0
+  ( upAxis = "Z"  metersPerUnit = 1 )
+
+  def Xform "World"
+  {
+      def Xform "dining_room_table" (prepend apiSchemas = ["PhysicsCollisionAPI"])
+      {                                   # static: collider, no RigidBodyAPI → not a body
+          def Mesh "mesh" { ... }
+      }
+      def Xform "square_wood_block" (
+          prepend apiSchemas = ["PhysicsRigidBodyAPI", "PhysicsMassAPI", "PhysicsCollisionAPI"]
+      )
+      {
+          float3 xformOp:translate = (0.02, 0.05, 0.755)
+          quatf  xformOp:orient    = (1, 0, 0, 0)     # USD authors (w, x, y, z)
+          def Mesh "mesh" { ... }
+      }
+      # … one Xform per dynamic object (jug04, vase_05, coffeemug, orange, b03_loafbread)
+  }
+  ```
+  The leaf prim name (`square_wood_block`) is the key used by the three JSON files. ⚠️ USD `orient` is stored **(w, x, y, z)**, whereas the JSON files below use **XYZW** — `add_usd` readback reconciles them.
+- **`<scene>_makeup.json`** — role partition. `sim_sampling` reads only `static`/`observed`/`hidden` into `Scene_Makeup`; `occluder`/`target` are generator bookkeeping.
+  ```json
+  {
+    "static":   ["dining_room_table"],
+    "observed": ["jug04", "vase_05", "coffeemug", "orange", "b03_loafbread"],
+    "hidden":   ["square_wood_block"],
+    "occluder": "jug04",
+    "target":   "square_wood_block"
+  }
+  ```
+- **`<scene>_modified_priors.json`** — one entry per dynamic object, in the *Priors* schema. Observed objects' mean = their own truth; the hidden target's mean = the **occluder's** XY (here `jug04`'s) at table-top Z. A **hand-edited copy** of the generator's `<scene>_priors.json` (same schema); nothing generates the `_modified_` variant automatically.
+  ```json
+  {
+    "square_wood_block": {
+      "position": [0.03, -0.12, 0.74, 0.0, 0.0, 0.0, 1.0],
+      "pos_std": 0.1, "rot_std": 0.1,
+      "x_min": -0.45, "x_max": 0.45,
+      "y_min": -0.30, "y_max": 0.30
+    },
+    "jug04": {
+      "position": [0.03, -0.12, 0.84, 0.0, 0.0, 0.13, 0.991],
+      "pos_std": 0.1, "rot_std": 0.1,
+      "x_min": -0.45, "x_max": 0.45,
+      "y_min": -0.30, "y_max": 0.30
+    }
+    // … one block per dynamic object
+  }
+  ```
+- **`<scene>_truth.json`** — flat `{name: [x,y,z,qx,qy,qz,qw]}` settled poses for the table + every dynamic object; used for the target-scene plot and `assign_correct` (the red truth marker on the per-object XY plots). Note `b03_loafbread` shares the block's XY at a higher Z — it is resting on the target.
+  ```json
+  {
+    "dining_room_table": [0.00,  0.00, 0.37,  0.0, 0.0, 0.00, 1.000],
+    "square_wood_block": [0.02,  0.05, 0.755, 0.0, 0.0, 0.00, 1.000],
+    "jug04":             [0.03, -0.12, 0.840, 0.0, 0.0, 0.13, 0.991],
+    "vase_05":           [-0.21, 0.18, 0.810, 0.0, 0.0, 0.00, 1.000],
+    "coffeemug":         [0.22,  0.11, 0.790, 0.0, 0.0, 0.40, 0.916],
+    "orange":            [-0.15,-0.20, 0.780, 0.0, 0.0, 0.00, 1.000],
+    "b03_loafbread":     [0.02,  0.05, 0.790, 0.0, 0.0, 0.05, 0.999]
+  }
+  ```
 
 ## Object Taxonomy (`properties/structs.py` + `properties/shapes.py`)
 
