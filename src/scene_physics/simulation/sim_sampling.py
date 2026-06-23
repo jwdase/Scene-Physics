@@ -54,7 +54,7 @@ def run_importance_sampling(scene_usd, prior_json, truth_json, intrinsics : Came
     # Step 0: Plot Target Scene
     plot_target_scene(truth_json, save_dir)
 
-    # Get point cloud and save
+    # Step 1: Get point cloud and save
     point_cloud = gen_save_point_cloud(scene_usd, intrinsics, f"{save_dir}/point_cloud.ply")
 
     # Step 2: Build our new world
