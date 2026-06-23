@@ -16,17 +16,31 @@ def exponential_decay(iteration, half_life=50):
     """Exponential decay with configurable half-life."""
     return max(0.1, np.exp(-0.693 * iteration / half_life))
 
+class LocPrior:
+    def __init__(self, positions : list):
+        self.pos_x = positions[0]
+        self.pos_y = positions[1]
+        self.pos_z = positions[2]
+
+        self.quat_x = positions[3]
+        self.quat_y = positions[4]
+        self.quat_z = positions[5]
+        self.quat_w = positions[6]
+
+    @property
+    def xform(self):
+        return np.array([
+                self.pos_x, self.pos_y, self.pos_z,
+                self.quat_x, self.quat_y, self.quat_z,
+                self.quat_w,
+        ])
+
 
 class Prior:
     def __init__(self, json : dict):
-        self.pos_x = json["position"][0]
-        self.pos_y = json["position"][1]
-        self.pos_z = json["position"][2]
-
-        self.quat_x = json["position"][3]
-        self.quat_y = json["position"][4]
-        self.quat_z = json["position"][5]
-        self.quat_w = json["position"][6]
+        self.proposals = [
+            LocPrior(pos) for pos in json["position"]
+        ]
 
         self.init_std_pos = json["pos_std"]
         self.init_std_rot = json["rot_std"]
@@ -36,13 +50,14 @@ class Prior:
         self.y_max = json["y_max"]
         self.y_min = json["y_min"]
 
-    @property
-    def xform(self):
-        return [
-                self.pos_x, self.pos_y, self.pos_z,
-                self.quat_x, self.quat_y, self.quat_z,
-                self.quat_w
-                ]
+
+    def begin_sample(self, rng, num_worlds):
+        locations = np.array([
+            prop.xform for prop in self.proposals
+        ])
+        n, _ = locations.shape
+        idx = rng.choice(list(range(n)), size=num_worlds)
+        return locations[idx]
 
 class Proposer:
     """
@@ -75,6 +90,9 @@ class Proposer:
     def propose(self, _, __):
         raise NotImplementedError("Propose must be implemented in child class")
 
+    def initial_proposal(self):
+        raise NotImplemented("Initial Proposal must be implemented in child class")
+
     def _update(self):
         self._pos_std_list.append(self._cur_pos_std)
         self._rot_std_list.append(self._cur_rot_std)
@@ -100,7 +118,6 @@ class Proposer:
         self._plot_rot_std(path)
 
     def _plot_pos_std(self, path):
-        import matplotlib.pyplot as plt
 
         plt.figure()
         plt.plot(self._pos_std_list)
@@ -128,10 +145,8 @@ class XYProposer(Proposer):
         self._cur_rot_std = 0.0  # No rotation for XYProposer
 
     def initial_proposal(self):
-        np_xform = np.array(self.prior.xform)
-        proposals = np.tile(np_xform, (self.num_worlds, 1))
-
-        proposals[1:, :2] += self.rng.normal(loc=0.0, scale=self._cur_pos_std, size=(self.num_worlds - 1, 2))
+        proposals = self.prior.begin_sample(self.rng, self.num_worlds)
+        proposals[:, :2] += self.rng.normal(loc=0.0, scale=self._cur_pos_std, size=(self.num_worlds, 2))
         
         self._update()
 
@@ -155,8 +170,7 @@ class XYProposer(Proposer):
 
 class XYZQProposer(Proposer):
     def initial_proposal(self):
-        np_xform = np.array(self.prior.xform)
-        proposals = np.tile(np_xform, (self.num_worlds, 1))
+        proposals = self.prior.begin_sample(self.rng, self.num_worlds)
 
         proposals[1:, :3] += self.rng.normal(loc=0.0, scale=self._cur_pos_std, size=(self.num_worlds - 1, 3))
         proposals[1:, 3:] = self._gen_rotations(proposals[1:, 3:])
