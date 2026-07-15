@@ -41,12 +41,27 @@ class Dynamic(Body):
         self.prior = Prior(prior_dict)
         self.proposer = proposer(rand_seed, self.num_worlds, self.prior, iterations)
 
-    def initialize(self, scene):
-        proposals = self._warp_to_numpy(scene)
-        proposals[self.allocs] = self.proposer.initial_proposal()
-        scene.body_q = self._numpy_to_warp(proposals)
+    def initialize(self, state):
+        return self.set_positions(
+                state,
+                self.proposer.initial_proposal()
+                )
 
-        return scene
+    def set_positions(self, state, locations):
+        """
+        Move object across many worlds to a given location
+
+        Note:
+            Expect a numpy array of all locations to update
+        """
+        assert (len(self.allocs), 7) == locations.shape
+
+        proposals = self._warp_to_numpy(state)
+        proposals[self.allocs] = locations
+        state.body_q = self._numpy_to_warp(proposals)
+
+        return state
+
     
     def propose(self, scene, likelihood):
         proposals = self._warp_to_numpy(scene)
@@ -74,7 +89,6 @@ class Dynamic(Body):
 
         if max_likelihood > self.best[0]:
             self.best = (max_likelihood, positions[max_index])
-
     
     def get_final_location(self):
         return self.best[1]

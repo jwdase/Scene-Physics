@@ -244,6 +244,7 @@ recordings/
 
 # Generated scene datasets
 generated_scenes/
+generated_scenes_human/
 
 # Warp GPU cache
 warp_cache/

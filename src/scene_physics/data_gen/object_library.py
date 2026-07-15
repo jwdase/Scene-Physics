@@ -110,4 +110,4 @@ def sample_objects(
     candidates = [c for c in (pool or available_objects(library_dir)) if c not in exclude]
     if n > len(candidates):
         raise ValueError(f"Requested {n} objects but only {len(candidates)} available")
-    return list(rng.choice(candidates, size=n, replace=False))
+    return [str(c) for c in rng.choice(candidates, size=n, replace=False)]

@@ -131,8 +131,27 @@ class ParallelPhysicsLikelihood:
 
         return state_0
 
+    def non_rank_physics(self, scene, object_collection : Object_Collection):
+        """
+        Generates likelihood for each world preserving order
+
+        NOTE:
+            Does not take rank of complete scene
+        """
+
+        init = self.still(scene)
+        pen = self._get_penetration(scene, object_collection)
+        disp, rot = self._get_physics_results(scene, object_collection)
+
+        return np.stack([init, -pen, -disp, -rot]).T
+
     def physics(self, scene, object_collection : Object_Collection):
-        """Generates likelihood for each world preserving order"""
+        """
+        Generates likelihood for each world preserving order
+
+        NOTE:
+            - We are applying a ranking scheme to all in a given sample
+        """
         get_rank = lambda a : rankdata(a, method="average") - 1.0
 
         # Get still render: Want HIGH simularity
